@@ -4,7 +4,9 @@ import net.createmod.catnip.data.Iterate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
@@ -32,6 +34,17 @@ public class AEStockBridgeBlock extends Block implements IBE<AEStockBridgeBlockE
 		if (placed == null)
 			return null;
 		return placed.setValue(POWERED, getPower(context.getLevel(), pos, null) > 0);
+	}
+
+	@Override
+	public void setPlacedBy(Level level, BlockPos pos, BlockState state, LivingEntity placer, ItemStack stack) {
+		super.setPlacedBy(level, pos, state, placer, stack);
+		if (!level.isClientSide && placer instanceof Player player) {
+			withBlockEntityDo(level, pos, bridge -> {
+				bridge.placedBy = player.getUUID();
+				bridge.notifyUpdate();
+			});
+		}
 	}
 
 	@Override
