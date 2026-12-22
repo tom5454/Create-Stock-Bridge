@@ -6,12 +6,14 @@ import net.createmod.catnip.data.Pair;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntityType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.items.ItemHandlerHelper;
 
 import com.simibubi.create.api.packager.InventoryIdentifier;
+import com.simibubi.create.content.logistics.box.PackageItem;
 import com.simibubi.create.content.logistics.packager.IdentifiedInventory;
 import com.simibubi.create.content.logistics.packager.PackagerBlockEntity;
 import com.simibubi.create.content.logistics.packager.PackagingRequest;
@@ -23,6 +25,7 @@ import appeng.api.config.Actionable;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.ICraftingLink;
 import appeng.api.networking.energy.IEnergyService;
+import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
 import appeng.api.storage.MEStorage;
@@ -84,9 +87,12 @@ public class AEStockBridgeBlockEntity extends AbstractAEStockBridgeBlockEntity {
 	@Override
 	public long insertCraftedItems(ICraftingLink link, AEKey what, long amount, Actionable action) {
 		if (what instanceof AEItemKey item) {
-			ItemStack is = item.toStack((int) amount);
-			ItemStack i = ItemHandlerHelper.insertItemStacked(inv.extractW, is, action == Actionable.MODULATE);
-			return amount - i.getCount();
+			int offered = (int) Math.min(amount, Integer.MAX_VALUE);
+			ItemStack is = item.toStack(offered);
+			ItemStack i = ItemHandlerHelper.insertItemStacked(inv.extractW, is, action == Actionable.SIMULATE);
+			int inserted = offered - i.getCount();
+			if (inserted > 0 && action == Actionable.MODULATE) saveChanges();
+			return inserted;
 		}
 		return 0;
 	}
@@ -109,13 +115,40 @@ public class AEStockBridgeBlockEntity extends AbstractAEStockBridgeBlockEntity {
 		int maxSpace = packagingRequest.getCount() - rem.getCount();
 		if (maxSpace < 1)return;
 
-		long extracted = StorageHelper.poweredExtraction(energySrc, networkInv, what, maxSpace, actionSource);
+		// Keep one powered operation and let Create decide when to start a new package.
+		int stackSize = packagingRequest.item().getMaxStackSize();
+		MEStorage source = maxSpace > stackSize && packagingRequest.item().getItem().canFitInsideContainerItems()
+				? new PackageSource(networkInv, stackSize) : networkInv;
+		long extracted = StorageHelper.poweredExtraction(energySrc, source, what, maxSpace, actionSource);
+		if (extracted <= 0) return;
 		ItemStack ex = ItemHandlerHelper.insertItemStacked(inv.extractW, packagingRequest.item().copyWithCount((int) extracted), false);
 		if (!ex.isEmpty()) {
 			networkInv.insert(AEItemKey.of(ex), ex.getCount(), Actionable.MODULATE, actionSource);
 		}
 		sendPulseNextSync();
 		notifyUpdate();
+	}
+
+	// Some external inventories simulate the full amount but commit at most one stack.
+	// Only retry full stacks. A short read is a shortage, not a reason to poll in a loop.
+	private record PackageSource(MEStorage storage, int stackSize) implements MEStorage {
+		@Override
+		public Component getDescription() {
+			return storage.getDescription();
+		}
+
+		@Override
+		public long extract(AEKey key, long amount, Actionable mode, IActionSource source) {
+			long total = storage.extract(key, amount, mode, source);
+			if (mode == Actionable.SIMULATE || total != stackSize) return total;
+			for (int slot = 1; slot < PackageItem.SLOTS && total < amount; slot++) {
+				long requested = Math.min(stackSize, amount - total);
+				long received = storage.extract(key, requested, mode, source);
+				total += received;
+				if (received < requested) break;
+			}
+			return total;
+		}
 	}
 
 	@Override
