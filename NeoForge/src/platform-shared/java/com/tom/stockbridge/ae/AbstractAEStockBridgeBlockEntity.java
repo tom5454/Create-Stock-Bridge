@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-import net.createmod.catnip.data.Pair;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
@@ -67,7 +66,8 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 	protected MultiCraftingTracker craftingTracker;
 	protected InventorySummary items;
 	protected final IActionSource actionSource;
-	private KeyCounter itemRequests = new KeyCounter();
+	private final KeyCounter itemRequests = new KeyCounter();
+	private final StockBridgeDispatch dispatch = new StockBridgeDispatch();
 
 	public AbstractAEStockBridgeBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) {
 		super(type, pos, state);
@@ -114,12 +114,13 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 			this.craftingTracker.readFromNBT(tag);
 
 			itemRequests.clear();
+			dispatch.reset();
 			ListTag list = tag.getList("requests", Tag.TAG_COMPOUND);
 			for(int i = 0; i < list.size(); ++i) {
 				var t = list.getCompound(i);
 				var key = AEKey.fromTagGeneric(registries, t);
 				long value = t.getLong("cnt");
-				itemRequests.add(key, value);
+				if (key instanceof AEItemKey && value > 0) itemRequests.add(key, value);
 			}
 		}
 	}
@@ -221,21 +222,14 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 	@Override
 	public void tick() {
 		super.tick();
-		if (!level.isClientSide && level.getGameTime() % 20 == Math.abs(worldPosition.hashCode()) % 20) {
+		if (!level.isClientSide && level.getGameTime() % 20 == Math.abs(worldPosition.hashCode() % 20)) {
 			items = behaviour.getItems();
+			boolean sent = dispatch.poll(this, itemRequests, items);
 			remountStorage();//TODO improve speed
-
-			List<Pair<AEKey, Integer>> toRemove = new ArrayList<>();
-			for (final Object2LongMap.Entry<AEKey> input : itemRequests) {
-				int req = behaviour.requestItem(((AEItemKey) input.getKey()).toStack(), (int) input.getLongValue());
-				toRemove.add(Pair.of(input.getKey(), req));
-			}
-			toRemove.forEach(p -> itemRequests.remove(p.getFirst(), p.getSecond()));
-			if (!toRemove.isEmpty()) {
+			if (sent) {
 				sendPulseNextSync();
 				notifyUpdate();
 			}
-			itemRequests.removeZeros();
 		}
 	}
 
@@ -255,11 +249,11 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 
 		@Override
 		public long extract(AEKey what, long amount, Actionable mode, IActionSource source) {
-			if (items != null && what instanceof AERemoteItemKey is) {
+			if (amount > 0 && items != null && what instanceof AERemoteItemKey is) {
 				int count = items.getCountOf(is.getReadOnlyStack());
 				long max = Math.min(count, amount);
 				if (mode == Actionable.MODULATE) {
-					items.erase(is.toStack((int) max));
+					StockBridgeDispatch.reserve(items, is.getReadOnlyStack(), max);
 				}
 				return max;
 			}
@@ -303,18 +297,16 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 
 	@Override
 	public InventorySummary fetchSummaryFromPackager() {
-		if (getPackager() == null)return InventorySummary.EMPTY;
+		var grid = mainNode.getGrid();
+		if (grid == null || !mainNode.isActive() || getPackager() == null) return InventorySummary.EMPTY;
 
 		InventorySummary sum = new InventorySummary();
 
-		mainNode.getGrid().getStorageService().getCachedInventory().forEach(e -> {
+		grid.getStorageService().getCachedInventory().forEach(e -> {
 			var item = e.getKey();
 			var amount = e.getLongValue();
-			if (item instanceof AEItemKey i) {
-				sum.add(i.toStack(), (int) amount);
-			} else if (item instanceof AERemoteItemKey i) {
-				// TODO exclude loop
-			}
+			if (item instanceof AEItemKey i && amount > 0)
+				sum.add(i.toStack(), (int) Math.min(amount, Integer.MAX_VALUE));
 		});
 		//mainNode.getGrid().getCraftingService().getCraftables(k -> k instanceof AEItemKey);
 
@@ -343,7 +335,9 @@ IGridConnectedBlockEntity, IPriorityHost, IStorageProvider, ICraftingProvider, I
 					cnt += input.getLongValue();
 				}
 			}
+			if (cnt <= 0) return false;
 			itemRequests.add(p.getResult(), cnt);
+			dispatch.pushed(this, p.getResult());
 			return true;
 		}
 		return false;
